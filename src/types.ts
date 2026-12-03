@@ -13,6 +13,9 @@ export interface Project {
   id: string;
   name: string;
   tasks: Task[];
+  ownerId?: string;
+  isOwner?: boolean;
+  members?: string[];
 }
 
 export interface KanbanColumnDef {

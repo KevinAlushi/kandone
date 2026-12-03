@@ -8,6 +8,7 @@ const THEME_KEY = 'solo-kanban-theme';
 export function useAppStore(user: User | null = null) {
   const [rawProjects, setRawProjects] = useState<any[]>([]);
   const [rawTasks, setRawTasks] = useState<any[]>([]);
+  const [rawMembers, setRawMembers] = useState<any[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [isLoaded, setIsLoaded] = useState(false);
@@ -35,6 +36,7 @@ export function useAppStore(user: User | null = null) {
     if (!user) {
       setRawProjects([]);
       setRawTasks([]);
+      setRawMembers([]);
       setActiveProjectId(null);
       setIsLoaded(true);
       return;
@@ -42,13 +44,16 @@ export function useAppStore(user: User | null = null) {
 
     setIsLoaded(false);
 
+    // Access rules in the database return the user's own projects plus any shared with them.
     const fetchData = async () => {
-      const [projectsRes, tasksRes] = await Promise.all([
-        supabase.from('projects').select('*').eq('owner_id', user.id).order('created_at', { ascending: false }),
-        supabase.from('tasks').select('*').eq('owner_id', user.id).order('order'),
+      const [projectsRes, tasksRes, membersRes] = await Promise.all([
+        supabase.from('projects').select('*').order('created_at', { ascending: false }),
+        supabase.from('tasks').select('*').order('order'),
+        supabase.from('project_members').select('*').order('created_at'),
       ]);
       if (projectsRes.data) setRawProjects(projectsRes.data);
       if (tasksRes.data) setRawTasks(tasksRes.data);
+      if (membersRes.data) setRawMembers(membersRes.data);
       setIsLoaded(true);
     };
 
@@ -57,7 +62,7 @@ export function useAppStore(user: User | null = null) {
     const projectsChannel = supabase
       .channel('projects-changes')
       .on('postgres_changes',
-        { event: '*', schema: 'public', table: 'projects', filter: `owner_id=eq.${user.id}` },
+        { event: '*', schema: 'public', table: 'projects' },
         (payload) => {
           if (payload.eventType === 'INSERT') setRawProjects((prev: any[]) => prev.some((p: any) => p.id === payload.new.id) ? prev : [payload.new, ...prev]);
           else if (payload.eventType === 'UPDATE') setRawProjects((prev: any[]) => prev.map((p: any) => p.id === payload.new.id ? payload.new : p));
@@ -69,7 +74,7 @@ export function useAppStore(user: User | null = null) {
     const tasksChannel = supabase
       .channel('tasks-changes')
       .on('postgres_changes',
-        { event: '*', schema: 'public', table: 'tasks', filter: `owner_id=eq.${user.id}` },
+        { event: '*', schema: 'public', table: 'tasks' },
         (payload) => {
           if (payload.eventType === 'INSERT') setRawTasks((prev: any[]) => prev.some((t: any) => t.id === payload.new.id) ? prev : [...prev, payload.new]);
           else if (payload.eventType === 'UPDATE') setRawTasks((prev: any[]) => prev.map((t: any) => t.id === payload.new.id ? payload.new : t));
@@ -78,9 +83,16 @@ export function useAppStore(user: User | null = null) {
       )
       .subscribe();
 
+    // Sharing changes (someone invited or removed) can add or take away whole projects, so reload everything.
+    const membersChannel = supabase
+      .channel('members-changes')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'project_members' }, () => { fetchData(); })
+      .subscribe();
+
     return () => {
       supabase.removeChannel(projectsChannel);
       supabase.removeChannel(tasksChannel);
+      supabase.removeChannel(membersChannel);
     };
   }, [user]);
 
@@ -88,6 +100,9 @@ export function useAppStore(user: User | null = null) {
     return rawProjects.map((p: any) => ({
       id: p.id,
       name: p.name,
+      ownerId: p.owner_id,
+      isOwner: !!user && p.owner_id === user.id,
+      members: rawMembers.filter((m: any) => m.project_id === p.id).map((m: any) => m.email as string),
       tasks: rawTasks
         .filter((t: any) => t.project_id === p.id)
         .map((t: any) => ({
@@ -100,7 +115,7 @@ export function useAppStore(user: User | null = null) {
         }))
         .sort((a: any, b: any) => a.order - b.order),
     }));
-  }, [rawProjects, rawTasks]);
+  }, [rawProjects, rawTasks, rawMembers, user]);
 
   useEffect(() => {
     setActiveProjectId((current: string | null) => {
@@ -140,6 +155,37 @@ export function useAppStore(user: User | null = null) {
     if (!user) return;
     const { error } = await supabase.from('projects').delete().eq('id', id);
     if (error) console.error('Error deleting project:', error);
+  };
+
+  const shareProject = async (projectId: string, email: string): Promise<string | null> => {
+    if (!user) return 'Not signed in';
+    const clean = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) return 'Enter a valid email address';
+    if (clean === (user.email ?? '').toLowerCase()) return "That's your own email";
+    const { data, error } = await supabase
+      .from('project_members')
+      .insert({ project_id: projectId, email: clean })
+      .select()
+      .single();
+    if (error) {
+      if (error.code === '23505') return 'Already shared with that email';
+      console.error('Error sharing project:', error);
+      return 'Could not share the project';
+    }
+    if (data) setRawMembers(prev => prev.some(m => m.project_id === projectId && m.email === clean) ? prev : [...prev, data]);
+    return null;
+  };
+
+  const removeMember = async (projectId: string, email: string) => {
+    if (!user) return;
+    const { error } = await supabase.from('project_members').delete().eq('project_id', projectId).eq('email', email);
+    if (error) { console.error('Error removing member:', error); return; }
+    const isMe = email.toLowerCase() === (user.email ?? '').toLowerCase();
+    setRawMembers(prev => prev.filter(m => !(m.project_id === projectId && m.email === email)));
+    if (isMe) {
+      setRawProjects(prev => prev.filter(p => p.id !== projectId));
+      setRawTasks(prev => prev.filter(t => t.project_id !== projectId));
+    }
   };
 
   const activeProject = projects.find(p => p.id === activeProjectId);
@@ -213,6 +259,8 @@ export function useAppStore(user: User | null = null) {
     toggleTheme,
     addProject,
     deleteProject,
+    shareProject,
+    removeMember,
     addTask,
     updateTaskStatus,
     deleteTask,

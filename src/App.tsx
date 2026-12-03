@@ -48,6 +48,8 @@ export default function App() {
         onSelectProject={store.setActiveProjectId}
         onAddProject={store.addProject}
         onDeleteProject={store.deleteProject}
+        onShareProject={store.shareProject}
+        onRemoveMember={store.removeMember}
         onToggleTheme={store.toggleTheme}
         onLogout={logout}
       />
